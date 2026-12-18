@@ -1,47 +1,66 @@
 package com.ahmad.finanzguru.data
 
 import java.time.LocalDate
+import java.time.YearMonth
 
 /**
- * Clearly-labelled SAMPLE data for the prototype.
- * Two months (Nov + Dec 2026) so contract detection has repeats to find.
+ * Clearly-labelled SAMPLE data (isSample = true on every row), generated
+ * relative to today — previous month + current month — so the overview,
+ * budgets and contract detection always have something current to show,
+ * whenever the sample is (re-)added. It can be deleted on its own from
+ * Settings or the overview banner, without touching real data.
  */
 object SampleData {
 
-    private fun tx(id: Long, date: String, title: String, euros: Double): Transaction {
-        val cents = Math.round(euros * 100)
-        return Transaction(
-            id = id,
-            date = LocalDate.parse(date),
-            title = title,
-            amountCents = cents,
-            category = categorise(title, cents),
-            isSample = true,
-        )
-    }
+    fun transactions(firstId: Long, today: LocalDate = LocalDate.now()): List<Transaction> {
+        var nextId = firstId
+        val currentMonth = YearMonth.from(today)
+        val previousMonth = currentMonth.minusMonths(1)
 
-    val transactions: List<Transaction> = listOf(
-        tx(1, "2026-11-01", "Miete Wohnung Berlin", -850.00),
-        tx(2, "2026-11-03", "REWE Markt Berlin", -64.32),
-        tx(3, "2026-11-05", "Netflix.com", -12.99),
-        tx(4, "2026-11-07", "Allianz Versicherung Hausrat", -18.40),
-        tx(5, "2026-11-10", "Telekom Deutschland Mobilfunk", -29.99),
-        tx(6, "2026-11-12", "Aldi Süd", -38.75),
-        tx(7, "2026-11-15", "FitX Fitnessstudio", -24.90),
-        tx(8, "2026-11-18", "DB Vertrieb Deutschlandticket", -58.00),
-        tx(9, "2026-11-20", "Stadtwerke Strom Abschlag", -74.00),
-        tx(10, "2026-11-28", "Gehalt Arbeitgeber GmbH", 2650.00),
-        tx(11, "2026-12-01", "Miete Wohnung Berlin", -850.00),
-        tx(12, "2026-12-02", "Edeka Center", -52.18),
-        tx(13, "2026-12-05", "Netflix.com", -12.99),
-        tx(14, "2026-12-07", "Allianz Versicherung Hausrat", -18.40),
-        tx(15, "2026-12-09", "Lidl Filiale", -41.26),
-        tx(16, "2026-12-10", "Telekom Deutschland Mobilfunk", -29.99),
-        tx(17, "2026-12-12", "Amazon.de Bestellung", -39.99),
-        tx(18, "2026-12-14", "Lieferando Restaurant", -27.50),
-        tx(19, "2026-12-15", "FitX Fitnessstudio", -24.90),
-        tx(20, "2026-12-16", "dm drogerie markt", -16.85),
-        tx(21, "2026-12-18", "DB Vertrieb Deutschlandticket", -58.00),
-        tx(22, "2026-12-20", "Stadtwerke Strom Abschlag", -74.00),
-    ).sortedByDescending { it.date }
+        fun dateIn(month: YearMonth, day: Int): LocalDate {
+            var date = month.atDay(minOf(day, month.lengthOfMonth()))
+            if (date.isAfter(today)) date = today
+            return date
+        }
+
+        fun tx(month: YearMonth, day: Int, title: String, euros: Double): Transaction {
+            val cents = Math.round(euros * 100)
+            return Transaction(
+                id = nextId++,
+                date = dateIn(month, day),
+                title = title,
+                amountCents = cents,
+                category = categorise(title, cents),
+                isSample = true,
+            )
+        }
+
+        return listOf(
+            // Previous month
+            tx(previousMonth, 1, "Miete Wohnung Berlin", -850.00),
+            tx(previousMonth, 3, "REWE Markt Berlin", -64.32),
+            tx(previousMonth, 5, "Netflix.com", -12.99),
+            tx(previousMonth, 7, "Allianz Versicherung Hausrat", -18.40),
+            tx(previousMonth, 10, "Telekom Deutschland Mobilfunk", -29.99),
+            tx(previousMonth, 12, "Aldi Süd", -38.75),
+            tx(previousMonth, 15, "FitX Fitnessstudio", -24.90),
+            tx(previousMonth, 18, "DB Vertrieb Deutschlandticket", -58.00),
+            tx(previousMonth, 20, "Stadtwerke Strom Abschlag", -74.00),
+            tx(previousMonth, 28, "Gehalt Arbeitgeber GmbH", 2650.00),
+            // Current month
+            tx(currentMonth, 1, "Miete Wohnung Berlin", -850.00),
+            tx(currentMonth, 2, "Edeka Center", -52.18),
+            tx(currentMonth, 5, "Netflix.com", -12.99),
+            tx(currentMonth, 7, "Allianz Versicherung Hausrat", -18.40),
+            tx(currentMonth, 9, "Lidl Filiale", -41.26),
+            tx(currentMonth, 10, "Telekom Deutschland Mobilfunk", -29.99),
+            tx(currentMonth, 12, "Amazon.de Bestellung", -39.99),
+            tx(currentMonth, 14, "Lieferando Restaurant", -27.50),
+            tx(currentMonth, 15, "FitX Fitnessstudio", -24.90),
+            tx(currentMonth, 16, "dm drogerie markt", -16.85),
+            tx(currentMonth, 18, "DB Vertrieb Deutschlandticket", -58.00),
+            tx(currentMonth, 20, "Stadtwerke Strom Abschlag", -74.00),
+            tx(currentMonth, 28, "Gehalt Arbeitgeber GmbH", 2650.00),
+        ).sortedWith(compareByDescending<Transaction> { it.date }.thenByDescending { it.id })
+    }
 }
