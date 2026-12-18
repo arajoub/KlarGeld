@@ -1,7 +1,26 @@
+import java.util.Base64
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+}
+
+// Stable DEBUG signing: CI runners each generate a different default debug
+// key, so Android refused to install a new build over the previous one
+// ("App nicht installiert"). The repo carries a shared debug keystore
+// (base64 text, debug-keystore.p12.b64 — DEBUG ONLY, never for release);
+// decode it here and sign debug builds with it so updates install in place
+// and app data survives. If the file is missing, the default debug signing
+// is used and the build still works.
+val debugKeystoreB64 = file("debug-keystore.p12.b64")
+val debugKeystoreFile = layout.buildDirectory.file("debug-keystore.p12").get().asFile
+if (debugKeystoreB64.exists()) {
+    debugKeystoreFile.parentFile.mkdirs()
+    val encoded = debugKeystoreB64.readLines()
+        .filterNot { it.trimStart().startsWith("#") }
+        .joinToString("")
+    debugKeystoreFile.writeBytes(Base64.getMimeDecoder().decode(encoded))
 }
 
 android {
@@ -12,8 +31,20 @@ android {
         applicationId = "com.ahmad.finanzguru"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.1"
+    }
+
+    signingConfigs {
+        if (debugKeystoreFile.exists()) {
+            getByName("debug") {
+                storeFile = debugKeystoreFile
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+                storeType = "PKCS12"
+            }
+        }
     }
 
     buildTypes {
