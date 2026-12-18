@@ -83,8 +83,28 @@ fun ImportScreen(
         message = buildString {
             append("انقرأ ${result.transactions.size} حركة: ${fresh.size} جديدة")
             if (duplicates > 0) append("، $duplicates مكررة رح نتجاهلها")
-            if (result.skippedRows > 0) append("، ${result.skippedRows} سطر ما انقرأ")
             append(".")
+            if (result.zeroAmountRows > 0) {
+                append(
+                    " ⚠️ ${result.zeroAmountRows} سطر مبلغه صفر — ما استوردناه. " +
+                        "إذا هاد مو متوقّع، تأكد إنك مختار ملف CSV الصح من البنك."
+                )
+            }
+            val otherSkips = result.skipReasons.filterKeys { it != "zero_amount" }
+            if (otherSkips.isNotEmpty()) {
+                val labels = mapOf(
+                    "no_date" to "بدون تاريخ مقروء",
+                    "no_amount" to "بدون مبلغ مقروء",
+                    "no_title" to "بدون عنوان",
+                    "state_skipped" to "ملغاة/مرتجعة",
+                    "short_row" to "سطر ناقص",
+                )
+                append(" سطور ما انقرأت: ")
+                append(otherSkips.entries.joinToString("، ") { (key, count) ->
+                    "$count ${labels[key] ?: key}"
+                })
+                append(".")
+            }
             if (uncategorized > 0) {
                 append(" منها $uncategorized غير مصنّفة — اضغط أي حركة بالمعاينة لتصنيفها قبل الاستيراد.")
             }
@@ -273,8 +293,10 @@ fun ImportScreen(
 
         item {
             MutedText(
-                "الصيغ المدعومة: CSV بأعمدة Buchungstag / Verwendungszweck / Betrag " +
-                    "(فاصلة منقوطة أو فاصلة، مبالغ ألمانية متل 1.234,56، ترميز UTF-8 أو Windows-1252)."
+                "الصيغ المدعومة: CSV من N26 وRevolut وWise وTrade Republic وDKB وING " +
+                    "وSparkasse وComdirect وغيرها — إنجليزي أو ألماني، فاصلة منقوطة أو فاصلة، " +
+                    "مبالغ متل 1.234,56 أو 1,234.56، ترميز UTF-8 أو Windows-1252. " +
+                    "السطور اللي مبلغها صفر ما بتنستورد وبننبّهك عنها."
             )
         }
     }

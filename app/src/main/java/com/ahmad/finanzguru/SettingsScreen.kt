@@ -186,7 +186,7 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(Modifier.width(10.dp))
-                        Text("KlarGeld — الإصدار 2.1", fontWeight = FontWeight.Bold)
+                        Text("KlarGeld — الإصدار 2.2", fontWeight = FontWeight.Bold)
                     }
                     MutedText(
                         "متابعة مصاريف بدون ربط بنك: استيراد CSV، تصنيف بيتعلّم منك، " +

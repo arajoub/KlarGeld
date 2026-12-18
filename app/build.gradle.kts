@@ -31,8 +31,8 @@ android {
         applicationId = "com.ahmad.finanzguru"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.1"
+        versionCode = 4
+        versionName = "2.2"
     }
 
     signingConfigs {
@@ -82,4 +82,5 @@ dependencies {
     implementation(libs.haze)
     implementation(libs.haze.materials)
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }

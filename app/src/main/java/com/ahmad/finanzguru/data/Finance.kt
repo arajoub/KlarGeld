@@ -181,21 +181,43 @@ object CsvParser {
         val transactions: List<Transaction>,
         val skippedRows: Int,
         val error: String? = null,
+        /** Rows whose amount column parsed to exactly 0 — never imported silently. */
+        val zeroAmountRows: Int = 0,
+        /** Why rows were skipped, by internal key: zero_amount, no_date,
+         *  no_amount, no_title, state_skipped, short_row. */
+        val skipReasons: Map<String, Int> = emptyMap(),
     )
 
-    private val dateFormats = listOf(
-        DateTimeFormatter.ofPattern("dd.MM.yyyy"),
-        DateTimeFormatter.ofPattern("dd.MM.yy"),
-        DateTimeFormatter.ofPattern("yyyy-MM-dd"),
-        DateTimeFormatter.ofPattern("dd/MM/yyyy"),
-        DateTimeFormatter.ISO_LOCAL_DATE,
+    private data class Columns(
+        val headerIndex: Int,
+        val dateCol: Int,
+        val payeeCol: Int,
+        val payerCol: Int,
+        val titleCol: Int,
+        val titleScore: Int,
+        val noteCol: Int,
+        val amountCol: Int,
+        val sollCol: Int,
+        val habenCol: Int,
+        val signCol: Int,
+        val stateCol: Int,
+        val score: Int,
     )
 
     /**
-     * Parses German bank CSV exports (semicolon or comma separated).
-     * Recognises common headers: Buchungstag/Datum, Verwendungszweck/
-     * Beschreibung/Name/Zahlungsempfänger, Betrag. Falls back to
-     * first-date-column + longest-text-column + last-number-column.
+     * Parses bank CSV exports from the German market, English and German
+     * headers, semicolon/comma/tab separated, quoted fields (including
+     * embedded newlines). Covered layouts include N26, Revolut, Wise,
+     * Trade Republic, DKB, ING, Sparkasse, Comdirect and generic
+     * Buchungstag/Verwendungszweck/Betrag files.
+     *
+     * The amount column is chosen by preference — Amount (EUR) /
+     * Betrag (€) / Umsatz in EUR first, then Amount/Betrag, then Umsatz —
+     * and Fee, Exchange Rate, Balance/Saldo, foreign-currency amount and
+     * account-number columns are never picked. (Picking "the last number
+     * in the row" was the old fallback and imported N26 rows with the
+     * 0.00 foreign-currency/exchange-rate value as the amount.)
+     * Zero-amount rows are counted and reported, never imported as 0.
      * Learned [rules] are applied before keyword categorisation.
      */
     fun parse(
@@ -203,117 +225,409 @@ object CsvParser {
         firstId: Long = System.currentTimeMillis(),
         rules: List<CategoryRule> = emptyList(),
     ): Result {
-        val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-        if (lines.isEmpty()) return Result(emptyList(), 0, "الملف فاضي")
+        val clean = text.removePrefix("\uFEFF")
+        if (clean.isBlank()) return Result(emptyList(), 0, "الملف فاضي")
 
-        val delimiter = if (lines.first().count { it == ';' } >= lines.first().count { it == ',' }) ';' else ','
-        val rows = lines.map { splitRow(it, delimiter) }
-
-        // Find a header row within the first 10 lines (some banks add preamble lines).
-        var headerIndex = -1
-        var dateCol = -1
-        var titleCol = -1
-        var amountCol = -1
-        for (i in rows.indices.take(10)) {
-            val cells = rows[i].map { it.lowercase() }
-            val d = cells.indexOfFirst { "buchungstag" in it || "buchungsdatum" in it || it == "datum" || "valuta" in it }
-            val a = cells.indexOfFirst { "betrag" in it || it == "amount" }
-            val t = cells.indexOfFirst {
-                "verwendungszweck" in it || "beschreibung" in it || "zahlungsempfänger" in it ||
-                    "auftraggeber" in it || it == "name" || "buchungstext" in it
-            }
-            if (d >= 0 && a >= 0) {
-                headerIndex = i; dateCol = d; amountCol = a; titleCol = t
-                break
+        // Pick the delimiter whose parse yields the most convincing header;
+        // preamble lines (DKB etc.) and commas inside German amounts make
+        // counting separators in the first line unreliable.
+        var bestRows: List<List<String>> = emptyList()
+        var bestColumns: Columns? = null
+        var bestDelimiter = ';'
+        for (delimiter in listOf(';', ',', '\t')) {
+            val rows = parseCsv(clean, delimiter).filter { row -> row.any { it.isNotBlank() } }
+            if (rows.isEmpty()) continue
+            val columns = findHeader(rows)
+            val score = columns?.score ?: -1
+            val bestScore = bestColumns?.score ?: -1
+            val wider = (rows.firstOrNull()?.size ?: 0) > (bestRows.firstOrNull()?.size ?: 0)
+            if (bestRows.isEmpty() || score > bestScore || (score == bestScore && wider)) {
+                bestRows = rows
+                bestColumns = columns
+                bestDelimiter = delimiter
             }
         }
+        val rows = bestRows
+        val columns = bestColumns
+        val commaThousands = bestDelimiter == ','
 
-        val dataRows = if (headerIndex >= 0) rows.drop(headerIndex + 1) else rows
+        val dataRows = if (columns != null) rows.drop(columns.headerIndex + 1) else rows
         val out = mutableListOf<Transaction>()
-        var skipped = 0
+        val reasons = mutableMapOf<String, Int>()
         var nextId = firstId
+        fun skip(reason: String) {
+            reasons[reason] = (reasons[reason] ?: 0) + 1
+        }
 
         for (row in dataRows) {
-            if (row.size < 2) { skipped++; continue }
+            if (row.size < 2) { skip("short_row"); continue }
             val date: LocalDate?
-            val amount: Long?
-            val title: String
-            if (headerIndex >= 0) {
-                date = parseDate(row.getOrNull(dateCol).orEmpty())
-                amount = parseAmount(row.getOrNull(amountCol).orEmpty())
-                title = when {
-                    titleCol >= 0 -> row.getOrNull(titleCol).orEmpty()
-                    else -> row.filterIndexed { idx, _ -> idx != dateCol && idx != amountCol }
-                        .maxByOrNull { it.length }.orEmpty()
+            var amount: Long?
+            var title: String
+            var note = ""
+            if (columns != null) {
+                if (columns.stateCol >= 0) {
+                    val state = row.getOrNull(columns.stateCol).orEmpty().lowercase()
+                    if (listOf("reverted", "declined", "failed", "cancelled", "canceled", "storniert")
+                            .any { it in state }
+                    ) { skip("state_skipped"); continue }
                 }
+                date = parseDate(row.getOrNull(columns.dateCol).orEmpty())
+                amount = when {
+                    columns.amountCol >= 0 ->
+                        parseAmount(row.getOrNull(columns.amountCol).orEmpty(), commaThousands)
+                    columns.sollCol >= 0 && columns.habenCol >= 0 -> {
+                        val soll = parseAmount(row.getOrNull(columns.sollCol).orEmpty(), commaThousands)
+                        val haben = parseAmount(row.getOrNull(columns.habenCol).orEmpty(), commaThousands)
+                        if (soll == null && haben == null) null
+                        else abs(haben ?: 0L) - abs(soll ?: 0L)
+                    }
+                    else -> null
+                }
+                if (amount != null && columns.signCol >= 0) {
+                    amount = applySignIndicator(amount, row.getOrNull(columns.signCol).orEmpty())
+                }
+                val payee = if (columns.payeeCol >= 0) row.getOrNull(columns.payeeCol).orEmpty() else ""
+                val payer = if (columns.payerCol >= 0) row.getOrNull(columns.payerCol).orEmpty() else ""
+                val generic = if (columns.titleCol >= 0) row.getOrNull(columns.titleCol).orEmpty() else ""
+                // Outgoing: the payee is the interesting name. Incoming: the payer.
+                // A weak generic column (payment reference) never beats a name.
+                val primary = if (amount != null && amount > 0) payer else payee
+                val secondary = if (amount != null && amount > 0) payee else payer
+                title = if (columns.titleScore >= 70) {
+                    primary.ifBlank { generic }.ifBlank { secondary }
+                } else {
+                    primary.ifBlank { secondary }.ifBlank { generic }
+                }
+                note = if (columns.noteCol >= 0) row.getOrNull(columns.noteCol).orEmpty() else ""
+                if (title.isBlank()) { title = note; note = "" }
             } else {
+                // No recognisable header: first date-like cell, and the last
+                // amount-like cell that carries a decimal separator (account
+                // numbers and references usually don't).
                 date = row.firstNotNullOfOrNull { parseDate(it) }
-                amount = row.asReversed().firstNotNullOfOrNull { parseAmount(it) }
-                title = row.maxByOrNull { it.length }.orEmpty()
+                val candidates = row.mapNotNull { cell ->
+                    val parsed = parseAmount(cell, commaThousands) ?: return@mapNotNull null
+                    val hasDecimal = cell.any { it == ',' || it == '.' }
+                    if (abs(parsed) > 1_000_000_000L) null else parsed to hasDecimal
+                }
+                amount = (candidates.lastOrNull { it.second } ?: candidates.lastOrNull())?.first
+                title = row.filter { parseAmount(it, commaThousands) == null && parseDate(it) == null }
+                    .maxByOrNull { it.length }.orEmpty()
             }
-            if (date == null || amount == null || title.isBlank()) { skipped++; continue }
+            when {
+                date == null -> { skip("no_date"); continue }
+                amount == null -> { skip("no_amount"); continue }
+                amount == 0L -> { skip("zero_amount"); continue }
+                title.isBlank() -> { skip("no_title"); continue }
+            }
             val cleanTitle = title.replace(Regex("\\s+"), " ").trim().take(80)
+            val cleanNote = note.replace(Regex("\\s+"), " ").trim().take(120)
+                .takeIf { it.isNotBlank() && !it.equals(cleanTitle, ignoreCase = true) }.orEmpty()
+            val category = learnedCategory(cleanTitle, rules)
+                ?: categorise("$cleanTitle $cleanNote", amount)
             out += Transaction(
                 id = nextId++,
                 date = date,
                 title = cleanTitle,
                 amountCents = amount,
-                category = categoriseWithRules(cleanTitle, amount, rules),
+                category = category,
+                note = cleanNote,
             )
         }
+        val skipped = reasons.values.sum()
         if (out.isEmpty()) {
-            return Result(emptyList(), skipped, "ما قدرت أقرأ حركات من هالملف. جرّب CSV من البنك بأعمدة Datum وBetrag.")
+            return Result(
+                emptyList(), skipped,
+                "ما قدرت أقرأ حركات من هالملف. جرّب CSV من البنك (N26، Revolut، DKB، ING، Sparkasse…) بأعمدة تاريخ ومبلغ.",
+                zeroAmountRows = reasons["zero_amount"] ?: 0,
+                skipReasons = reasons,
+            )
         }
-        return Result(out.sortedByDescending { it.date }, skipped)
+        return Result(
+            out.sortedByDescending { it.date }, skipped,
+            zeroAmountRows = reasons["zero_amount"] ?: 0,
+            skipReasons = reasons,
+        )
     }
 
+    /** "datum", "amount eur", "zahlungsempfaenger" — umlauts folded, punctuation dropped. */
+    private fun normalizeHeader(raw: String): String = raw.lowercase()
+        .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+        .replace(Regex("[^a-z0-9]+"), " ")
+        .trim()
+        .replace(Regex("\\s+"), " ")
+
+    private fun findHeader(rows: List<List<String>>): Columns? {
+        var best: Columns? = null
+        for (i in rows.indices.take(15)) {
+            val headers = rows[i].map { normalizeHeader(it) }
+            fun bestCol(score: (String) -> Int): Pair<Int, Int> {
+                var col = -1
+                var top = 0
+                headers.forEachIndexed { idx, h ->
+                    val s = score(h)
+                    if (s > top) { top = s; col = idx }
+                }
+                return col to top
+            }
+            val (dateCol, dateScore) = bestCol { dateHeaderScore(it) }
+            val (amountCol, amountScore) = bestCol { amountHeaderScore(it) }
+            val sollCol = headers.indexOfFirst { it == "soll" || it.startsWith("soll ") }
+            val habenCol = headers.indexOfFirst { it == "haben" || it.startsWith("haben ") }
+            val hasAmount = amountCol >= 0 || (sollCol >= 0 && habenCol >= 0)
+            if (dateCol < 0 || !hasAmount) continue
+            val (payeeCol, payeeScore) = bestCol { payeeHeaderScore(it) }
+            val (payerCol, _) = bestCol { payerHeaderScore(it) }
+            val (titleCol, titleScore) = bestCol { titleHeaderScore(it) }
+            val (noteCol, _) = bestCol { noteHeaderScore(it) }
+            val signCol = headers.indexOfFirst {
+                it in setOf("s h", "soll haben", "debit credit", "direction", "umsatztyp", "buchungsart")
+            }
+            val stateCol = headers.indexOfFirst { it == "state" || it == "status" }
+            val score = dateScore + (if (amountCol >= 0) amountScore else 85) +
+                maxOf(payeeScore, titleScore)
+            val columns = Columns(
+                headerIndex = i, dateCol = dateCol, payeeCol = payeeCol,
+                payerCol = payerCol, titleCol = titleCol, titleScore = titleScore, noteCol = noteCol,
+                amountCol = if (amountCol >= 0) amountCol else -1,
+                sollCol = sollCol, habenCol = habenCol,
+                signCol = signCol, stateCol = stateCol, score = score,
+            )
+            if (best == null || score > best.score) best = columns
+        }
+        return best
+    }
+
+    private fun dateHeaderScore(h: String): Int = when {
+        listOf("expiry", "faellig", "due", "geburt", "birth").any { it in h } -> 0
+        "completed" in h || "finished" in h -> 100
+        "buchungstag" in h || "buchungsdatum" in h || "booking" in h -> 100
+        h == "date" || h == "datum" -> 90
+        "transaction date" in h || "transaktionsdatum" in h || "buchungsdatum" in h -> 90
+        "valuta" in h || "wertstellung" in h || "value date" in h -> 80
+        "started" in h || "created" in h -> 70
+        "date" in h || "datum" in h -> 60
+        else -> 0
+    }
+
+    private fun amountHeaderScore(h: String): Int {
+        val tokens = h.split(" ").toSet()
+        // Never the transaction amount: fees, FX, balances, foreign-currency
+        // or original amounts, prices, taxes, account identifiers.
+        val excluded = listOf(
+            "fee", "fees", "gebuehr", "exchange", "wechselkurs", "fx", "rate",
+            "balance", "saldo", "kontostand", "foreign", "fremdwaehrung",
+            "original", "price", "preis", "kurs", "tax", "steuer", "shares",
+            "stueck", "account", "konto", "iban", "bic", "blz", "referenz",
+            "reference", "id", "number", "nummer", "limit", "available",
+        )
+        if (tokens.any { it in excluded }) return 0
+        val foreignCode = tokens.any { it in setOf("usd", "gbp", "chf", "pln", "sek", "dkk", "nok", "czk", "huf", "try") }
+        return when {
+            h in setOf(
+                "amount eur", "betrag eur", "umsatz in eur", "umsatz eur",
+                "amount in eur", "betrag in eur", "eur amount", "transaction amount eur",
+            ) -> 100
+            "eur" in tokens && tokens.any { it in setOf("amount", "betrag", "umsatz") } -> 95
+            h in setOf("amount", "betrag", "umsatzbetrag", "buchungsbetrag", "transaction amount", "net amount") -> 85
+            foreignCode -> 30
+            "amount" in tokens || "betrag" in tokens -> 75
+            h == "umsatz" -> 65
+            "umsatz" in tokens -> 55
+            h == "wert" || h == "value" -> 40
+            else -> 0
+        }
+    }
+
+    private fun payeeHeaderScore(h: String): Int = when {
+        "zahlungsempfaenger" in h || h == "payee" || "payee name" in h -> 100
+        "beguenstigter" in h || "counterparty name" in h -> 100
+        h == "empfaenger" || h.endsWith(" empfaenger") -> 95
+        else -> 0
+    }
+
+    private fun payerHeaderScore(h: String): Int = when {
+        "zahlungspflichtig" in h || "payer name" in h -> 100
+        "auftraggeber" in h -> 95
+        h == "payer" || h == "sender" || "absender" in h -> 90
+        else -> 0
+    }
+
+    private fun titleHeaderScore(h: String): Int = when {
+        "merchant" in h -> 95
+        h == "name" -> 90
+        "description" in h || "beschreibung" in h -> 85
+        "buchungstext" in h -> 80
+        "verwendungszweck" in h -> 70
+        "payment reference" in h -> 60
+        h == "vorgang" || h == "type" || h == "typ" -> 30
+        else -> 0
+    }
+
+    private fun noteHeaderScore(h: String): Int = when {
+        "verwendungszweck" in h -> 90
+        "payment reference" in h || h == "reference" -> 85
+        h == "note" || h == "notiz" || "beschreibung" in h || "description" in h -> 70
+        else -> 0
+    }
+
+    /** Direction / S-H / Umsatztyp columns on unsigned-amount exports. */
+    private fun applySignIndicator(amount: Long, raw: String): Long {
+        val v = raw.trim().lowercase()
+        val negative = v in setOf("s", "soll", "debit", "out", "ausgang", "lastschrift", "dr") ||
+            "ausgang" in v || "outgoing" in v || "lastschrift" in v
+        val positive = v in setOf("h", "haben", "credit", "in", "eingang", "gutschrift", "cr") ||
+            "eingang" in v || "incoming" in v || "gutschrift" in v
+        return when {
+            negative -> -abs(amount)
+            positive -> abs(amount)
+            else -> amount
+        }
+    }
+
+    private val numericDateFormats = listOf(
+        DateTimeFormatter.ofPattern("yyyy-MM-dd"),
+        DateTimeFormatter.ofPattern("dd.MM.yyyy"),
+        DateTimeFormatter.ofPattern("dd.MM.yy"),
+        DateTimeFormatter.ofPattern("dd/MM/yyyy"),
+        DateTimeFormatter.ofPattern("yyyy/MM/dd"),
+        DateTimeFormatter.ofPattern("dd-MM-yyyy"),
+        DateTimeFormatter.ofPattern("MM/dd/yyyy"),
+    )
+
     fun parseDate(raw: String): LocalDate? {
-        val s = raw.trim().trim('"')
+        var s = raw.trim().trim('"')
         if (s.isEmpty()) return null
-        for (fmt in dateFormats) {
-            try { return LocalDate.parse(s, fmt) } catch (_: Exception) { }
+        // Datetime exports (Revolut "2026-11-27 10:11:12"): keep the date part.
+        Regex("""\d{4}-\d{2}-\d{2}""").find(s)?.let { s = it.value }
+            ?: Regex("""\d{1,2}[./-]\d{1,2}[./-]\d{2,4}""").find(s)?.let { s = it.value }
+        for (fmt in numericDateFormats) {
+            try {
+                val date = LocalDate.parse(s, fmt)
+                if (date.year in 1990..2100) return date
+            } catch (_: Exception) { }
+        }
+        val named = s.replace(",", " ").replace(Regex("\\s+"), " ").trim()
+        for (locale in listOf(java.util.Locale.ENGLISH, java.util.Locale.GERMAN)) {
+            for (pattern in listOf("dd MMM yyyy", "d MMM yyyy", "MMM dd yyyy", "dd. MMM yyyy")) {
+                try {
+                    val date = LocalDate.parse(
+                        named,
+                        DateTimeFormatter.ofPattern(pattern, locale),
+                    )
+                    if (date.year in 1990..2100) return date
+                } catch (_: Exception) { }
+            }
         }
         return null
     }
 
-    /** Parses "1.234,56", "-45,99", "1234.56", "45,99 EUR", "(12,00)". */
-    fun parseAmount(raw: String): Long? {
+    /**
+     * Parses "1.234,56", "1,234.56", "-45,99", "1234.56", "45,99 EUR",
+     * "(12,00)", "12,00 S" (Soll = negative), "500,00 H" (Haben),
+     * trailing minus, Swiss "1'234.56". Integer arithmetic, no doubles.
+     * [commaThousands] is set for comma-delimited (English) files, where a
+     * quoted "1,234" means one thousand, not 1.234.
+     */
+    fun parseAmount(raw: String, commaThousands: Boolean = false): Long? {
         var s = raw.trim().trim('"')
-            .replace("EUR", "", ignoreCase = true)
-            .replace("€", "")
-            .replace(" ", "")
-            .replace("\u00A0", "")
         if (s.isEmpty()) return null
         var negative = false
+        var markerSign: Boolean? = null
+        val marker = Regex("""(?i)^(.*?)[\s]*\b(S|H|DR|CR)$""").find(s)
+            ?: Regex("""(?i)^(S|H|DR|CR)[\s]+(.*)$""").find(s)
+        if (marker != null) {
+            val groups = marker.groupValues
+            val word = groups.drop(1).first { it.uppercase() in setOf("S", "H", "DR", "CR") }
+            s = groups.drop(1).first { it.uppercase() !in setOf("S", "H", "DR", "CR") }
+            markerSign = word.uppercase() in setOf("S", "DR")
+        }
+        s = s.replace(Regex("""(?i)\b(EUR|USD|GBP|CHF|PLN|SEK|DKK|NOK|CZK|HUF|TRY)\b"""), "")
+            .replace("€", "").replace("$", "").replace("£", "")
+            .replace(" ", "").replace("\u00A0", "").replace("\u202F", "")
+            .replace("'", "")
+        if (s.isEmpty()) return null
         if (s.startsWith("(") && s.endsWith(")")) { negative = true; s = s.drop(1).dropLast(1) }
         if (s.endsWith("-")) { negative = true; s = s.dropLast(1) }
         if (s.startsWith("-")) { negative = true; s = s.drop(1) }
         if (s.startsWith("+")) s = s.drop(1)
         if (!s.any { it.isDigit() }) return null
         if (!s.all { it.isDigit() || it == '.' || it == ',' }) return null
-        val normalized = when {
-            ',' in s && '.' in s -> s.replace(".", "").replace(",", ".")
-            ',' in s -> s.replace(",", ".")
-            else -> s
+
+        val intPart: String
+        val fracPart: String
+        val hasComma = ',' in s
+        val hasDot = '.' in s
+        when {
+            hasComma && hasDot -> {
+                // The last separator is the decimal one.
+                if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                    val t = s.replace(".", "")
+                    intPart = t.substringBefore(',')
+                    fracPart = t.substringAfter(',')
+                } else {
+                    val t = s.replace(",", "")
+                    intPart = t.substringBefore('.')
+                    fracPart = t.substringAfter('.')
+                }
+            }
+            hasComma -> {
+                if (Regex("""\d{1,3}(,\d{3})+""").matches(s) && (commaThousands || s.count { it == ',' } > 1)) {
+                    intPart = s.replace(",", ""); fracPart = ""
+                } else {
+                    intPart = s.substringBefore(','); fracPart = s.substringAfter(',')
+                }
+            }
+            hasDot -> {
+                if (Regex("""\d{1,3}(\.\d{3})+""").matches(s)) {
+                    // German thousands without decimals: "1.234" = 1234 EUR.
+                    // English amounts carry 2 decimals, so 3-digit groups are safe.
+                    intPart = s.replace(".", ""); fracPart = ""
+                } else {
+                    intPart = s.substringBefore('.'); fracPart = s.substringAfter('.')
+                }
+            }
+            else -> { intPart = s; fracPart = "" }
         }
-        val value = normalized.toDoubleOrNull() ?: return null
-        val cents = Math.round(value * 100)
-        return if (negative) -cents else cents
+        if (intPart.isEmpty() && fracPart.isEmpty()) return null
+        if (intPart.length > 9) return null
+        if (!fracPart.all { it.isDigit() }) return null
+        var cents = (intPart.ifEmpty { "0" }.toLongOrNull() ?: return null) * 100
+        val frac2 = (fracPart + "00").take(2)
+        cents += frac2.toLongOrNull() ?: return null
+        if (fracPart.length > 2 && fracPart[2] >= '5') cents += 1
+        val isNegative = markerSign ?: negative
+        return if (isNegative) -cents else cents
     }
 
-    private fun splitRow(line: String, delimiter: Char): List<String> {
-        val cells = mutableListOf<String>()
-        val current = StringBuilder()
+    /** Full CSV tokenizer: quoted fields, "" escapes, embedded newlines. */
+    private fun parseCsv(text: String, delimiter: Char): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        var row = mutableListOf<String>()
+        val cell = StringBuilder()
         var inQuotes = false
-        for (ch in line) {
+        var i = 0
+        fun endCell() { row += cell.toString().trim(); cell.clear() }
+        fun endRow() { endCell(); rows += row; row = mutableListOf() }
+        while (i < text.length) {
+            val ch = text[i]
             when {
+                inQuotes && ch == '"' && i + 1 < text.length && text[i + 1] == '"' -> {
+                    cell.append('"'); i++
+                }
                 ch == '"' -> inQuotes = !inQuotes
-                ch == delimiter && !inQuotes -> { cells += current.toString().trim(); current.clear() }
-                else -> current.append(ch)
+                !inQuotes && ch == delimiter -> endCell()
+                !inQuotes && (ch == '\n' || ch == '\r') -> {
+                    if (ch == '\r' && i + 1 < text.length && text[i + 1] == '\n') i++
+                    endRow()
+                }
+                else -> cell.append(ch)
             }
+            i++
         }
-        cells += current.toString().trim()
-        return cells
+        if (cell.isNotEmpty() || row.isNotEmpty()) endRow()
+        return rows
     }
 }
 
